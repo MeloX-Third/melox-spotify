@@ -67,7 +67,41 @@
     return pageResult(await get(host, 'me/playlists', paging(page, size)), page, size, playlist);
   }
   const likedSongs = { id: 'liked-songs', title: '已点赞歌曲', isEditable: false };
+  async function fetchLyrics(track, host) {
+    const title = typeof track.title === 'string' ? track.title.trim() : '';
+    const artist = track.artists?.[0]?.name;
+    if (!title || typeof artist !== 'string' || !artist.trim()) return { lines: [] };
+    const duration = Number.isFinite(track.durationMs) && track.durationMs > 0 ? track.durationMs / 1000 : null;
+    const query = `track_name=${encodeURIComponent(title)}&artist_name=${encodeURIComponent(artist.trim())}`;
+    for (const suffix of duration === null ? [''] : [`&duration=${Math.round(duration)}`, '']) {
+      const response = await host.http.request({ url: `https://lrclib.net/api/get?${query}${suffix}`,
+        headers: { Accept: 'application/json', 'User-Agent': 'MeloX (https://github.com/MeloX-Third/MeloX-Android)' } });
+      if (response.status === 404) continue;
+      if (response.status === 429) throw { code: 'RATE_LIMITED' };
+      if (response.status !== 200) throw { code: 'NETWORK_REQUEST_FAILED' };
+      const lyric = JSON.parse(response.body);
+      if (duration !== null && (!Number.isFinite(lyric?.duration) || Math.abs(lyric.duration - duration) > 3)) continue;
+      if (lyric?.instrumental === true) return { lines: [] };
+      const lines = [];
+      if (typeof lyric?.syncedLyrics === 'string') {
+        for (const row of lyric.syncedLyrics.split(/\r?\n/)) {
+          const match = /^\[(\d{1,4}):(\d{2})(?:[.:](\d{1,3}))?\](.*)$/.exec(row);
+          if (!match) continue;
+          const timeMs = (+match[1] * 60 + +match[2]) * 1000 + Number((match[3] ?? '').padEnd(3, '0'));
+          if (timeMs <= 86400000) lines.push({ timeMs, text: match[4].trim().slice(0, 4096) });
+        }
+      }
+      if (lines.some(line => line.text)) return { lines: lines.sort((a, b) => a.timeMs - b.timeMs).slice(0, 2000) };
+      if (typeof lyric?.plainLyrics === 'string' && lyric.plainLyrics.trim()) {
+        return { isUnsynchronized: true, lines: lyric.plainLyrics.split(/\r?\n/).map(row => row.trim())
+          .filter(Boolean).slice(0, 2000).map(text => ({ timeMs: 0, text: text.slice(0, 4096) })) };
+      }
+    }
+    return { lines: [] };
+  }
+
   globalThis.meloxPlugin = {
+    lyrics: fetchLyrics,
     search: (query, page, size, host) => search(host, 'track', query, page, size, entry => track(entry)),
     searchAlbums: (query, page, size, host) => search(host, 'album', query, page, size, album),
     searchArtists: (query, page, size, host) => search(host, 'artist', query, page, size, artist),
