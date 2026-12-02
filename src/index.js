@@ -33,11 +33,11 @@
       ...(item.is_playable === false ? { availability: 'unavailable' } : {}),
     };
   }
-  async function get(host, path, query = {}, body) {
+  async function get(host, path, query = {}, body, method = body === undefined ? "GET" : "POST") {
     if (!host.account) fail('LOGIN_REQUIRED');
     const params = Object.entries(query).map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&');
     const response = await host.http.request({ url: `https://api.spotify.com/v1/${path}${params ? '?' + params : ''}`, credential: 'active',
-      ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }) });
+      method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     if (response.status === 401) fail('AUTH_EXPIRED');
     if (response.status === 403) fail('PERMISSION_DENIED');
     if (response.status === 404) fail('NOT_FOUND');
@@ -102,6 +102,15 @@
 
   globalThis.meloxPlugin = {
     lyrics: fetchLyrics,
+    async isFavorite(item, host) {
+      const result = await get(host, 'me/library/contains', { ids: `spotify:track:${id(item?.id)}` });
+      if (!Array.isArray(result) || result.length !== 1 || typeof result[0] !== 'boolean') fail('NETWORK_REQUEST_FAILED');
+      return result[0];
+    },
+    async setFavorite(item, favorite, host) {
+      if (typeof favorite !== 'boolean') fail('INVALID_ARGUMENT');
+      await get(host, 'me/library', { ids: `spotify:track:${id(item?.id)}` }, undefined, favorite ? 'PUT' : 'DELETE');
+    },
     search: (query, page, size, host) => search(host, 'track', query, page, size, entry => track(entry)),
     searchAlbums: (query, page, size, host) => search(host, 'album', query, page, size, album),
     searchArtists: (query, page, size, host) => search(host, 'artist', query, page, size, artist),

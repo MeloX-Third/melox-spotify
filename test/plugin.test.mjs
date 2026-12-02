@@ -66,3 +66,21 @@ test('append checks playlist ownership at write time', async () => {
   await plugin.addTrackToPlaylist({ id: resource }, resource, mock('listener'));
   assert.equal(writes, 1);
 });
+
+test('favorites read and write the exact track without putting credentials in the URL', async () => {
+  const calls = [];
+  const context = { account: { id: 'local' }, http: { async request(request) {
+    const url = new URL(request.url);
+    assert.equal(url.origin, 'https://api.spotify.com');
+    assert.deepEqual([...url.searchParams], [['ids', `spotify:track:${resource}`]]);
+    assert.equal(request.credential, 'active');
+    assert.equal(request.body, undefined);
+    calls.push([request.method, url.pathname]);
+    return request.method === 'GET' ? json([true]) : { status: 200, body: '' };
+  } } };
+  const track = { id: resource };
+  assert.equal(await plugin.isFavorite(track, context), true);
+  await plugin.setFavorite(track, true, context);
+  await plugin.setFavorite(track, false, context);
+  assert.deepEqual(calls, [['GET', '/v1/me/library/contains'], ['PUT', '/v1/me/library'], ['DELETE', '/v1/me/library']]);
+});

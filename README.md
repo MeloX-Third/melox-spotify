@@ -7,3 +7,5 @@
 插件源码使用 GPL-3.0-only。打包脚本许可见 `BUILD-SCRIPT-LICENSE`。
 
 歌词通过 LRCLIB 按歌曲、歌手和时长匹配。无逐行时间轴时可显示纯文本歌词。
+
+点赞状态查询需要 `user-library-read`，点赞和取消点赞需要 `user-library-modify` 和支持认证写入的 MeloX 宿主。
