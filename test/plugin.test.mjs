@@ -34,3 +34,35 @@ test('playlist detail maps current and legacy item fields', async () => {
     : json({ id: resource, name: 'Playlist' })));
   assert.deepEqual(Array.from(result.tracks.items, item => item.title), ['Current', 'Legacy']);
 });
+
+test('liked songs occupy one row and preserve normal playlist pagination', async () => {
+  const items = [resource, 'a'.repeat(22), 'b'.repeat(22)].map(id => ({ id, name: id }));
+  const mock = host(url => {
+    if (url.pathname === '/v1/me/tracks') return json({ items: [{ track: items[0] }], total: 1 });
+    const start = Number(url.searchParams.get('offset'));
+    const size = Number(url.searchParams.get('limit'));
+    return json({ items: items.slice(start, start + size), total: items.length, next: start + size < items.length ? 'next' : null });
+  });
+  const first = await plugin.userPlaylists(1, 2, mock);
+  const second = await plugin.userPlaylists(2, 2, mock);
+  assert.deepEqual([...first.items, ...second.items].map(item => item.id), ['liked-songs', ...items.map(item => item.id)]);
+  assert.equal((await plugin.playlistDetail('liked-songs', 1, 2, mock)).tracks.items[0].id, resource);
+});
+
+test('append checks playlist ownership at write time', async () => {
+  let writes = 0;
+  const mock = owner => ({ account: { id: 'local' }, http: { async request(request) {
+    const path = new URL(request.url).pathname;
+    if (path.endsWith('/me')) return json({ id: 'listener' });
+    if (path.endsWith('/items')) {
+      assert.equal(request.method, 'POST');
+      assert.deepEqual(JSON.parse(request.body), { uris: [`spotify:track:${resource}`] });
+      writes++;
+      return json({});
+    }
+    return json({ id: resource, owner: { id: owner } });
+  } } });
+  await assert.rejects(() => plugin.addTrackToPlaylist({ id: resource }, resource, mock('another')), { code: 'PERMISSION_DENIED' });
+  await plugin.addTrackToPlaylist({ id: resource }, resource, mock('listener'));
+  assert.equal(writes, 1);
+});

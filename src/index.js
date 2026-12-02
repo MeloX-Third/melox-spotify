@@ -33,16 +33,17 @@
       ...(item.is_playable === false ? { availability: 'unavailable' } : {}),
     };
   }
-  async function get(host, path, query = {}) {
+  async function get(host, path, query = {}, body) {
     if (!host.account) fail('LOGIN_REQUIRED');
     const params = Object.entries(query).map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&');
-    const response = await host.http.request({ url: `https://api.spotify.com/v1/${path}${params ? '?' + params : ''}`, credential: 'active' });
+    const response = await host.http.request({ url: `https://api.spotify.com/v1/${path}${params ? '?' + params : ''}`, credential: 'active',
+      ...(body === undefined ? {} : { method: 'POST', body: JSON.stringify(body) }) });
     if (response.status === 401) fail('AUTH_EXPIRED');
     if (response.status === 403) fail('PERMISSION_DENIED');
     if (response.status === 404) fail('NOT_FOUND');
     if (response.status === 429) fail('RATE_LIMITED');
     if (response.status < 200 || response.status >= 300) fail('NETWORK_REQUEST_FAILED');
-    return JSON.parse(response.body);
+    return response.body ? JSON.parse(response.body) : null;
   }
   const empty = (page, pageSize) => ({ items: [], page, pageSize, hasMore: false });
   const paging = (page, size, limit = 50) => ({ offset: (page - 1) * Math.min(size, limit), limit: Math.min(size, limit) });
@@ -65,13 +66,48 @@
   async function playlists(page, size, host) {
     return pageResult(await get(host, 'me/playlists', paging(page, size)), page, size, playlist);
   }
+  const likedSongs = { id: 'liked-songs', title: '已点赞歌曲', isEditable: false };
   globalThis.meloxPlugin = {
     search: (query, page, size, host) => search(host, 'track', query, page, size, entry => track(entry)),
     searchAlbums: (query, page, size, host) => search(host, 'album', query, page, size, album),
     searchArtists: (query, page, size, host) => search(host, 'artist', query, page, size, artist),
     searchPlaylists: (query, page, size, host) => search(host, 'playlist', query, page, size, playlist),
     playlists,
-    userPlaylists: playlists,
+    async userPlaylists(page, size, host) {
+      const limit = Math.min(size, 50);
+      const offset = (page - 1) * limit;
+      if (page === 1 && limit === 1) {
+        const data = await get(host, 'me/playlists', { limit: 1 });
+        return { ...empty(page, size), items: [likedSongs], hasMore: Boolean(data.items?.length) };
+      }
+      const data = await get(host, 'me/playlists', {
+        offset: Math.max(0, offset - 1), limit: page === 1 ? limit - 1 : limit,
+      });
+      const result = pageResult(data, page, size, playlist);
+      if (page === 1) result.items.unshift(likedSongs);
+      if (result.total !== undefined) result.total++;
+      return result;
+    },
+    async writablePlaylists(page, size, host) {
+      const account = await profile(host);
+      if (!account) fail('LOGIN_REQUIRED');
+      const data = await get(host, 'me/playlists', paging(page, size));
+      const result = pageResult(data, page, size, item => {
+        const mapped = item?.owner?.id === account.id ? playlist(item) : null;
+        return mapped ? { ...mapped, isEditable: true } : null;
+      });
+      delete result.total;
+      return result;
+    },
+    async addTrackToPlaylist(item, collection, host) {
+      const itemId = id(item?.id);
+      const resource = `playlists/${id(collection)}`;
+      const account = await profile(host);
+      if (!account) fail('LOGIN_REQUIRED');
+      const data = await get(host, resource, { fields: 'id,owner(id)' });
+      if (data?.id !== collection || data.owner?.id !== account.id) fail('PERMISSION_DENIED');
+      await get(host, `${resource}/items`, {}, { uris: [`spotify:track:${itemId}`] });
+    },
     accountSummary: profile,
     async authenticationStatus(host) {
       if (!host.account) return { type: 'signedOut' };
@@ -82,6 +118,10 @@
       }
     },
     async playlistDetail(value, page, size, host) {
+      if (value === likedSongs.id) {
+        const data = await get(host, 'me/tracks', paging(page, size));
+        return { summary: likedSongs, tracks: pageResult(data, page, size, entry => track(entry?.track)) };
+      }
       const resource = `playlists/${id(value)}`;
       const summary = playlist(await get(host, resource, { fields: 'id,name,images' }));
       if (!summary || summary.id !== value) fail('NOT_FOUND');
