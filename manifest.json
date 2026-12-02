@@ -1,0 +1,10 @@
+{
+  "id": "org.melox.spotify",
+  "name": "Spotify",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "entry": "index.js",
+  "capabilities": ["search", "albums", "artists", "playlists", "userLibrary", "authentication"],
+  "networkDomains": ["api.spotify.com", "i.scdn.co", "mosaic.scdn.co"],
+  "authentication": {"type":"apiToken","header":"Authorization","prefix":"Bearer ","domains":["api.spotify.com"]}
+}

@@ -1,0 +1,127 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+(() => {
+  const fail = code => { throw { code }; };
+  const name = (value, fallback, limit = 1024) => typeof value === 'string' && value.trim() ? value.trim().slice(0, limit) : fallback;
+  const isId = value => typeof value === 'string' && /^[A-Za-z0-9]{22}$/.test(value);
+  function id(value) {
+    if (!isId(value)) fail('INVALID_ARGUMENT');
+    return value;
+  }
+  function image(images) {
+    const artworkUrl = images?.find(item => typeof item?.url === 'string' && /^https:\/\/(?:i|mosaic)\.scdn\.co\/[^\s\\#]+$/.test(item.url))?.url;
+    return artworkUrl ? { artworkUrl } : {};
+  }
+  function artist(item) {
+    return isId(item?.id) ? { id: item.id, name: name(item.name, 'Unknown artist', 512), ...image(item.images) } : null;
+  }
+  function album(item) {
+    return isId(item?.id) ? { id: item.id, title: name(item.name, 'Spotify album'), ...image(item.images) } : null;
+  }
+  function playlist(item) {
+    return isId(item?.id) ? { id: item.id, title: name(item.name, 'Spotify playlist'), ...image(item.images) } : null;
+  }
+  function track(item, parentAlbum = item?.album) {
+    if (!isId(item?.id) || item.is_local || (item.type && item.type !== 'track')) return null;
+    const artists = (Array.isArray(item.artists) ? item.artists : []).slice(0, 32).map(entry => ({
+      ...(isId(entry?.id) ? { id: entry.id } : {}), name: name(entry?.name, 'Unknown artist', 512),
+    }));
+    const record = album(parentAlbum);
+    return {
+      id: item.id, title: name(item.name, 'Spotify track'), artists: artists.length ? artists : [{ name: 'Unknown artist' }],
+      ...(record ? { album: { id: record.id, name: record.title }, ...image(parentAlbum.images) } : {}),
+      ...(Number.isInteger(item.duration_ms) && item.duration_ms >= 0 && item.duration_ms <= 86400000 ? { durationMs: item.duration_ms } : {}),
+      ...(item.is_playable === false ? { availability: 'unavailable' } : {}),
+    };
+  }
+  async function get(host, path, query = {}) {
+    if (!host.account) fail('LOGIN_REQUIRED');
+    const params = Object.entries(query).map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&');
+    const response = await host.http.request({ url: `https://api.spotify.com/v1/${path}${params ? '?' + params : ''}`, credential: 'active' });
+    if (response.status === 401) fail('AUTH_EXPIRED');
+    if (response.status === 403) fail('PERMISSION_DENIED');
+    if (response.status === 404) fail('NOT_FOUND');
+    if (response.status === 429) fail('RATE_LIMITED');
+    if (response.status < 200 || response.status >= 300) fail('NETWORK_REQUEST_FAILED');
+    return JSON.parse(response.body);
+  }
+  const empty = (page, pageSize) => ({ items: [], page, pageSize, hasMore: false });
+  const paging = (page, size, limit = 50) => ({ offset: (page - 1) * Math.min(size, limit), limit: Math.min(size, limit) });
+  function pageResult(data, page, size, map) {
+    return { ...empty(page, size), items: (Array.isArray(data?.items) ? data.items : []).slice(0, size).map(map).filter(Boolean),
+      hasMore: typeof data?.next === 'string' && data.next.length > 0,
+      ...(Number.isSafeInteger(data?.total) && data.total >= 0 ? { total: data.total } : {}) };
+  }
+  async function search(host, type, query, page, size, map) {
+    if (!query.trim()) return empty(page, size);
+    const data = await get(host, 'search', { q: query, type, ...paging(page, size, 10) });
+    return pageResult(data[`${type}s`], page, size, map);
+  }
+  async function profile(host) {
+    if (!host.account) return null;
+    const user = await get(host, 'me');
+    if (typeof user.id !== 'string' || !user.id.trim()) fail('NETWORK_REQUEST_FAILED');
+    return { id: user.id, displayName: name(user.display_name, user.id, 120) };
+  }
+  async function playlists(page, size, host) {
+    return pageResult(await get(host, 'me/playlists', paging(page, size)), page, size, playlist);
+  }
+  globalThis.meloxPlugin = {
+    search: (query, page, size, host) => search(host, 'track', query, page, size, entry => track(entry)),
+    searchAlbums: (query, page, size, host) => search(host, 'album', query, page, size, album),
+    searchArtists: (query, page, size, host) => search(host, 'artist', query, page, size, artist),
+    searchPlaylists: (query, page, size, host) => search(host, 'playlist', query, page, size, playlist),
+    playlists,
+    userPlaylists: playlists,
+    accountSummary: profile,
+    async authenticationStatus(host) {
+      if (!host.account) return { type: 'signedOut' };
+      try { return { type: 'signedIn', account: await profile(host) }; }
+      catch (error) {
+        if (error?.code === 'AUTH_EXPIRED') return { type: 'expired', accountId: host.account.id };
+        throw error;
+      }
+    },
+    async playlistDetail(value, page, size, host) {
+      const resource = `playlists/${id(value)}`;
+      const summary = playlist(await get(host, resource, { fields: 'id,name,images' }));
+      if (!summary || summary.id !== value) fail('NOT_FOUND');
+      const data = await get(host, `${resource}/items`, { ...paging(page, size), fields: 'items(item(id,name,type,is_local,is_playable,duration_ms,artists(id,name),album(id,name,images)),track(id,name,type,is_local,is_playable,duration_ms,artists(id,name),album(id,name,images))),total,next' });
+      return { summary, tracks: pageResult(data, page, size, entry => track(entry?.item ?? entry?.track)) };
+    },
+    async albumDetail(value, page, size, host) {
+      const resource = `albums/${id(value)}`;
+      const root = await get(host, resource);
+      const summary = album(root);
+      if (!summary || summary.id !== value) fail('NOT_FOUND');
+      const data = await get(host, `${resource}/tracks`, paging(page, size));
+      return { summary, tracks: pageResult(data, page, size, item => track(item, root)) };
+    },
+    async artistDetail(value, page, size, host) {
+      const resource = `artists/${id(value)}`;
+      const summary = artist(await get(host, resource));
+      if (!summary || summary.id !== value) fail('NOT_FOUND');
+      const data = await get(host, `${resource}/top-tracks`);
+      const all = (Array.isArray(data.tracks) ? data.tracks : []).map(item => track(item)).filter(Boolean);
+      const offset = (page - 1) * size;
+      return { summary, tracks: { ...empty(page, size), items: all.slice(offset, offset + size), total: all.length, hasMore: offset + size < all.length } };
+    },
+    async savedAlbums(page, size, host) {
+      return pageResult(await get(host, 'me/albums', paging(page, size)), page, size, entry => album(entry?.album));
+    },
+    async followedArtists(page, size, host) {
+      const key = `following.${Math.min(size, 50)}`;
+      const saved = page === 1 ? {} : JSON.parse(await host.storage.get(key) ?? '{}');
+      const after = saved[page];
+      if (page > 1 && !isId(after)) return empty(page, size);
+      const data = await get(host, 'me/following', { type: 'artist', limit: Math.min(size, 50), ...(after ? { after } : {}) });
+      const result = pageResult(data.artists, page, size, artist);
+      const cursor = data.artists?.cursors?.after;
+      result.hasMore = result.hasMore && isId(cursor) && cursor !== after;
+      if (result.hasMore) saved[page + 1] = cursor;
+      else delete saved[page + 1];
+      for (const position of Object.keys(saved)) if (Number(position) < page - 10) delete saved[position];
+      await host.storage.set(key, JSON.stringify(saved));
+      return result;
+    },
+  };
+})();
