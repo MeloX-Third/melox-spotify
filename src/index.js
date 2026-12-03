@@ -14,17 +14,33 @@
   function artist(item) {
     return isId(item?.id) ? { id: item.id, name: name(item.name, 'Unknown artist', 512), ...image(item.images) } : null;
   }
+  function artistRefs(items) {
+    return (Array.isArray(items) ? items : []).slice(0, 32).filter(entry => name(entry?.name, '', 512)).map(entry => ({
+      ...(isId(entry.id) ? { id: entry.id } : {}), name: name(entry.name, '', 512),
+    }));
+  }
   function album(item) {
-    return isId(item?.id) ? { id: item.id, title: name(item.name, 'Spotify album'), ...image(item.images) } : null;
+    if (!isId(item?.id)) return null;
+    const releaseDate = name(item.release_date, '', 80);
+    const trackCount = item.total_tracks;
+    return { id: item.id, title: name(item.name, 'Spotify album'), ...image(item.images),
+      artists: artistRefs(item.artists), ...(releaseDate ? { releaseDate } : {}),
+      ...(Number.isSafeInteger(trackCount) && trackCount >= 0 ? { trackCount } : {}),
+    };
   }
   function playlist(item) {
-    return isId(item?.id) ? { id: item.id, title: name(item.name, 'Spotify playlist'), ...image(item.images) } : null;
+    if (!isId(item?.id)) return null;
+    const creatorName = name(item.owner?.display_name, '', 4096);
+    const description = name(item.description, '', 4096);
+    const trackCount = item.items?.total ?? item.tracks?.total;
+    return { id: item.id, title: name(item.name, 'Spotify playlist'), ...image(item.images),
+      ...(creatorName ? { creatorName } : {}), ...(description ? { description } : {}),
+      ...(Number.isInteger(trackCount) && trackCount >= 0 && trackCount <= 2147483647 ? { trackCount } : {}),
+    };
   }
   function track(item, parentAlbum = item?.album) {
     if (!isId(item?.id) || item.is_local || (item.type && item.type !== 'track')) return null;
-    const artists = (Array.isArray(item.artists) ? item.artists : []).slice(0, 32).map(entry => ({
-      ...(isId(entry?.id) ? { id: entry.id } : {}), name: name(entry?.name, 'Unknown artist', 512),
-    }));
+    const artists = artistRefs(item.artists);
     const record = album(parentAlbum);
     const isrc = item.external_ids?.isrc;
     return {
@@ -188,9 +204,9 @@
         return { summary: likedSongs, tracks: pageResult(data, page, size, entry => track(entry?.track)) };
       }
       const resource = `playlists/${id(value)}`;
-      const summary = playlist(await get(host, resource, { fields: 'id,name,images' }));
+      const summary = playlist(await get(host, resource, { fields: 'id,name,images,description,owner(display_name),items(total),tracks(total)' }));
       if (!summary || summary.id !== value) fail('NOT_FOUND');
-      const data = await get(host, `${resource}/items`, { ...paging(page, size), fields: 'items(item(id,name,type,is_local,is_playable,duration_ms,artists(id,name),album(id,name,images)),track(id,name,type,is_local,is_playable,duration_ms,artists(id,name),album(id,name,images))),total,next' });
+      const data = await get(host, `${resource}/items`, { ...paging(page, size), fields: 'items(item(id,name,type,is_local,is_playable,duration_ms,external_ids(isrc),artists(id,name),album(id,name,images)),track(id,name,type,is_local,is_playable,duration_ms,external_ids(isrc),artists(id,name),album(id,name,images))),total,next' });
       return { summary, tracks: pageResult(data, page, size, entry => track(entry?.item ?? entry?.track)) };
     },
     async albumDetail(value, page, size, host) {

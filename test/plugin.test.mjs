@@ -95,3 +95,19 @@ test('favorites read and write the exact track without putting credentials in th
   await plugin.setFavorite(track, false, context);
   assert.deepEqual(calls, [['GET', '/v1/me/library/contains'], ['PUT', '/v1/me/library'], ['DELETE', '/v1/me/library']]);
 });
+
+test('catalog retains old album and playlist metadata', async () => {
+  const album = {id: resource, name: 'Album', release_date: '2021', total_tracks: 6,
+    artists: [{id: 'a'.repeat(22), name: 'Artist'}]};
+  const playlist = {id: resource, name: 'Playlist', description: 'Notes', owner: {display_name: 'Owner'}, tracks: {total: 9}};
+  const mock = host(url => url.searchParams.get('type') === 'album'
+    ? json({albums: {items: [album]}}) : json({playlists: {items: [playlist]}}));
+  const a = (await plugin.searchAlbums('song', 1, 10, mock)).items[0];
+  assert.equal(a.artists[0].id, 'a'.repeat(22));
+  assert.equal(a.releaseDate, '2021');
+  assert.equal(a.trackCount, 6);
+  const p = (await plugin.searchPlaylists('song', 1, 10, mock)).items[0];
+  assert.equal(p.creatorName, 'Owner');
+  assert.equal(p.description, 'Notes');
+  assert.equal(p.trackCount, 9);
+});
