@@ -53,9 +53,29 @@
       ...(Number.isSafeInteger(data?.total) && data.total >= 0 ? { total: data.total } : {}) };
   }
   async function search(host, type, query, page, size, map) {
-    if (!query.trim()) return empty(page, size);
-    const data = await get(host, 'search', { q: query, type, ...paging(page, size, 10) });
-    return pageResult(data[`${type}s`], page, size, map);
+    const q = query.trim();
+    if (!q) return empty(page, size);
+    // Search endpoints accept at most ten results per request. Keep numbered
+    // pages aligned with the caller's size while respecting the broker quota.
+    if (size > 50) fail('UNSUPPORTED_OPERATION');
+    let offset = (page - 1) * size;
+    if (offset > 1000) return empty(page, size);
+    let remaining = size;
+    const result = empty(page, size);
+    while (remaining > 0 && offset <= 1000) {
+      const limit = Math.min(10, remaining);
+      const response = await get(host, 'search', { q, type, market: 'from_token', offset, limit });
+      const data = response?.[`${type}s`];
+      const batch = pageResult(data, page, limit, map);
+      const received = Array.isArray(data?.items) ? data.items.slice(0, limit).length : 0;
+      result.items.push(...batch.items);
+      if (batch.total !== undefined) result.total = batch.total;
+      offset += received;
+      remaining -= received;
+      result.hasMore = received === limit && offset <= 1000 && batch.hasMore;
+      if (!result.hasMore) break;
+    }
+    return result;
   }
   async function profile(host) {
     if (!host.account) return null;

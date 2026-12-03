@@ -13,14 +13,24 @@ const host = handler => ({ account: { id: 'local' }, http: { async request(reque
   return handler(url);
 } } });
 const json = data => ({ status: 200, body: JSON.stringify(data) });
-test('search retains the requested page and reads only Spotify API', async () => {
-  const result = await plugin.search('a & b', 2, 25, host(url => {
+test('search assembles the requested Spotify window using contiguous offsets', async () => {
+  const offsets = [];
+  const result = await plugin.search(' a & b ', 2, 25, host(url => {
     assert.equal(url.searchParams.get('q'), 'a & b');
-    assert.equal(url.searchParams.get('offset'), '10');
-    return json({ tracks: { items: [{ id: resource, name: 'Demo' }], next: 'next' } });
+    assert.equal(url.searchParams.get('market'), 'from_token');
+    const offset = Number(url.searchParams.get('offset'));
+    const limit = Number(url.searchParams.get('limit'));
+    offsets.push(offset);
+    assert.equal(limit, offset === 45 ? 5 : 10);
+    return json({tracks: {items: Array.from({length: limit}, (_, index) => ({
+      id: String(offset + index).padStart(22, '0'), name: 'Demo',
+    })), next: 'next', total: 100}});
   }));
+  assert.deepEqual(offsets, [25, 35, 45]);
   assert.equal(result.pageSize, 25);
-  assert.equal(result.items[0].id, resource);
+  assert.equal(result.items.length, 25);
+  assert.equal(result.items[0].id, '25'.padStart(22, '0'));
+  assert.equal(result.items.at(-1).id, '49'.padStart(22, '0'));
   assert.equal(result.hasMore, true);
 });
 test('credentials expire explicitly', async () => {
