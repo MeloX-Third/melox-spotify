@@ -23,12 +23,13 @@ test('search assembles the requested Spotify window using contiguous offsets', a
     offsets.push(offset);
     assert.equal(limit, offset === 45 ? 5 : 10);
     return json({tracks: {items: Array.from({length: limit}, (_, index) => ({
-      id: String(offset + index).padStart(22, '0'), name: 'Demo',
+      id: String(offset + index).padStart(22, '0'), name: 'Demo', external_ids: {isrc: 'USABC2401234'},
     })), next: 'next', total: 100}});
   }));
   assert.deepEqual(offsets, [25, 35, 45]);
   assert.equal(result.pageSize, 25);
   assert.equal(result.items.length, 25);
+  assert.equal(result.items[0].isrc, 'USABC2401234');
   assert.equal(result.items[0].id, '25'.padStart(22, '0'));
   assert.equal(result.items.at(-1).id, '49'.padStart(22, '0'));
   assert.equal(result.hasMore, true);

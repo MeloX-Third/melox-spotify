@@ -26,11 +26,13 @@
       ...(isId(entry?.id) ? { id: entry.id } : {}), name: name(entry?.name, 'Unknown artist', 512),
     }));
     const record = album(parentAlbum);
+    const isrc = item.external_ids?.isrc;
     return {
       id: item.id, title: name(item.name, 'Spotify track'), artists: artists.length ? artists : [{ name: 'Unknown artist' }],
       ...(record ? { album: { id: record.id, name: record.title }, ...image(parentAlbum.images) } : {}),
       ...(Number.isInteger(item.duration_ms) && item.duration_ms >= 0 && item.duration_ms <= 86400000 ? { durationMs: item.duration_ms } : {}),
-      ...(item.is_playable === false ? { availability: 'unavailable' } : {}),
+      ...(item.is_playable === false ? { availability: 'regionRestricted' } : {}),
+      ...(typeof isrc === 'string' && /^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$/.test(isrc) ? { isrc } : {}),
     };
   }
   async function get(host, path, query = {}, body, method = body === undefined ? "GET" : "POST") {
