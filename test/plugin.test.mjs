@@ -111,3 +111,28 @@ test('catalog retains old album and playlist metadata', async () => {
   assert.equal(p.description, 'Notes');
   assert.equal(p.trackCount, 9);
 });
+
+test('supports playlist create, rename, delete, removeMember and reorder', async () => {
+  const calls = [];
+  const context = { account: { id: 'local' }, http: { async request(request) {
+    const u = new URL(request.url);
+    calls.push([request.method, u.pathname, request.body ? JSON.parse(request.body) : null]);
+    if (request.method === 'POST' && u.pathname === '/v1/me/playlists') return json({ id: resource, name: 'New List', owner: { id: 'me' } });
+    return request.method === 'GET' ? json({}) : { status: 200, body: '' };
+  } } };
+  const created = await plugin.createPlaylist('New List', context);
+  assert.equal(created.id, resource);
+  await plugin.renamePlaylist(resource, 'Renamed', context);
+  await plugin.removePlaylistMember(resource, `1:${resource}`, context);
+  await plugin.movePlaylistMember(resource, `0:${resource}`, `2:${'a'.repeat(22)}`, false, context);
+  await plugin.deletePlaylist(resource, context);
+  assert.deepEqual(calls.map(([m, p]) => `${m} ${p}`), [
+    'POST /v1/me/playlists',
+    `PUT /v1/playlists/${resource}`,
+    `DELETE /v1/playlists/${resource}/items`,
+    `PUT /v1/playlists/${resource}/items`,
+    `DELETE /v1/playlists/${resource}/followers`,
+  ]);
+  assert.deepEqual(calls[2][2], { uris: [`spotify:track:${resource}`] });
+  assert.deepEqual(calls[3][2], { range_start: 0, insert_before: 3, range_length: 1 });
+});
