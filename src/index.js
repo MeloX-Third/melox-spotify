@@ -349,6 +349,15 @@
       await host.storage.set(key,JSON.stringify({account:account.id,pages:saved}));
       return result;
     },
+    async resolvePlayback(item, _quality, host) {
+      if (typeof item?.id !== 'string' || !/^[A-Za-z0-9]{22}$/.test(item.id) ||
+          ['previewOnly','unavailable'].includes(item.availability)) return {type:'unavailable'};
+      if (!host.account || item.spotifyNativeMediaAvailable !== true) return {type:'loginRequired'};
+      return {type:'nativeAccountMedia',id:item.id};
+    },
+    async resolveDownload(item, quality, host) {
+      return globalThis.meloxPlugin.resolvePlayback(item,quality,host);
+    },
     async uiPage(_request, host) {
       let status = '未登录';
       if (host.account) {
@@ -364,7 +373,7 @@
         template: 'detail',
         controls: [
           { id: 'status', type: 'status', label: '会话状态', value: status },
-          { id: 'playback', type: 'status', label: '音频播放', value: 'Spotify Web API 不提供全曲音频流；开启「跨平台自动匹配回退」后播放 Spotify 曲目会自动通过其他已启用音源匹配播放，或在完整版 MeloX 中使用内置 librespot。' },
+          { id: 'playback', type: 'status', label: '音频播放', value: 'Spotify Web API 不提供全曲。经审核的插件需关联当前宿主 Spotify 账号并开启授权媒体开关，由宿主原生引擎解析同一首歌。导入的 Web API Token 只用于目录与歌单。' },
           { id: 'token_hint', type: 'status', label: '权限要求', value: '歌单读写需 playlist-modify-public/private；点赞需 user-library-read/modify；关注艺人需 user-follow-read。' },
         ],
       };
