@@ -105,10 +105,29 @@
     return pageResult(await get(host, 'me/playlists', paging(page, size)), page, size, item => playlist(item));
   }
   const likedSongs = { id: 'liked-songs', title: '已点赞歌曲', isEditable: false };
+  const snapshotId = value => typeof value === 'string' && /^[A-Za-z0-9+/_=-]{1,256}$/.test(value);
   function parseMember(memberId) {
-    const m = /^(?:(\d+):)?([A-Za-z0-9]{22})$/.exec(memberId);
-    if (!m) fail('INVALID_ARGUMENT');
-    return { pos: m[1] !== undefined ? Number(m[1]) : undefined, trackId: m[2] };
+    const match = /^(\d{1,10}):([A-Za-z0-9]{22}):([A-Za-z0-9+/_=-]{1,256})$/.exec(memberId);
+    if (!match) fail('INVALID_ARGUMENT');
+    const position = Number(match[1]);
+    if (position > 2147483646) fail('INVALID_ARGUMENT');
+    return { position, trackId: match[2], snapshot: match[3] };
+  }
+  async function checkMembers(host, playlistId, entries) {
+      const resource = `playlists/${id(playlistId)}`;
+      const account = await profile(host);
+      const query = { fields: 'id,collaborative,owner(id),snapshot_id' };
+      const requireEditableSnapshot = item => {
+        if (!account || item?.id !== playlistId || (!item.collaborative && item.owner?.id !== account.id)) fail('PERMISSION_DENIED');
+        if (item.snapshot_id !== entries[0].snapshot) fail('NOT_FOUND');
+      };
+      requireEditableSnapshot(await get(host, resource, query));
+      for (const entry of entries) {
+        const page = await get(host, `${resource}/items`, { offset: entry.position, limit: 1, fields: 'items(item(id),track(id))' });
+        const row = page?.items?.[0];
+        if ((row?.item ?? row?.track)?.id !== entry.trackId) fail('NOT_FOUND');
+      }
+      requireEditableSnapshot(await get(host, resource, query));
   }
   async function fetchLyrics(track, host) {
     const title = typeof track.title === 'string' ? track.title.trim() : '';
@@ -144,6 +163,11 @@
   }
 
   globalThis.meloxPlugin = {
+    async mediaOrder(requested,options) {
+      if(!Array.isArray(options)||!options.length||options.length>128) throw {code:'INVALID_ARGUMENT'};
+      const compare = (a,b) => b.score-a.score || a.priority-b.priority;
+      return {keys:options.slice().sort(compare).map(o=>o.key)};
+    },
     lyrics: fetchLyrics,
     async isFavorite(item, host) {
       const result = await get(host, 'me/library/contains', { ids: `spotify:track:${id(item?.id)}` });
@@ -177,13 +201,25 @@
     async writablePlaylists(page, size, host) {
       const account = await profile(host);
       if (!account) fail('LOGIN_REQUIRED');
-      const data = await get(host, 'me/playlists', paging(page, size));
-      const result = pageResult(data, page, size, item => {
-        const mapped = (item?.collaborative || item?.owner?.id === account.id) ? playlist(item, account.id) : null;
-        return mapped ? { ...mapped, isEditable: true } : null;
-      });
-      delete result.total;
-      return result;
+      const offset = (page-1)*size;
+      const writable = [];
+      let start = 0, total;
+      // Filter first, then paginate. Reserve one broker request for /me.
+      for (let batch=0;batch<15;batch++) {
+        const data = await get(host,'me/playlists',{limit:50,offset:start});
+        if (!Array.isArray(data.items) || data.items.length > 50 || !Number.isSafeInteger(data.total) ||
+            data.total < start+data.items.length || (total != null && total !== data.total)) fail('NETWORK_REQUEST_FAILED');
+        total = data.total;
+        for (const item of data.items) {
+          if (!item || (!item.collaborative && item.owner?.id !== account.id)) continue;
+          const mapped = playlist(item,account.id);
+          if (mapped) writable.push({...mapped,isEditable:true});
+        }
+        start += data.items.length;
+        if (start === total) return {items:writable.slice(offset,offset+size),page,pageSize:size,total:writable.length,hasMore:writable.length>offset+size};
+        if (!data.items.length) fail('NETWORK_REQUEST_FAILED');
+      }
+      fail('UNSUPPORTED_OPERATION');
     },
     async addTrackToPlaylist(item, collection, host) {
       const itemId = id(item?.id);
@@ -210,25 +246,26 @@
       await get(host, `playlists/${id(playlistId)}/followers`, {}, undefined, 'DELETE');
     },
     async removePlaylistMember(playlistId, memberId, host) {
-      const { trackId } = parseMember(memberId);
-      await get(host, `playlists/${id(playlistId)}/items`, {}, { uris: [`spotify:track:${trackId}`] }, 'DELETE');
+      const member = parseMember(memberId);
+      await checkMembers(host, playlistId, [member]);
+      // Only the positional version of the endpoint is safe for duplicate URIs.
+      // Never fall back to DELETE /items with a bare URI, including after a 404.
+      const result = await get(host, `playlists/${id(playlistId)}/tracks`, {}, {
+        tracks: [{uri:`spotify:track:${member.trackId}`, positions:[member.position]}], snapshot_id:member.snapshot,
+      }, 'DELETE');
+      if (!snapshotId(result?.snapshot_id) || result.snapshot_id === member.snapshot) fail('NETWORK_REQUEST_FAILED');
     },
     async movePlaylistMember(playlistId, memberId, anchorId, before, host) {
       const resource = `playlists/${id(playlistId)}`;
-      const m = parseMember(memberId);
-      const a = parseMember(anchorId);
-      let from = m.pos;
-      let anchor = a.pos;
-      if (from === undefined || anchor === undefined) {
-        const data = await get(host, `${resource}/items`, { limit: 100, offset: 0, fields: 'items(item(id),track(id))' });
-        const ids = (Array.isArray(data?.items) ? data.items : []).map(entry => (entry?.item ?? entry?.track)?.id);
-        from = ids.indexOf(m.trackId);
-        anchor = ids.indexOf(a.trackId);
-        if (from < 0 || anchor < 0) fail('NOT_FOUND');
-      }
-      if (from === anchor) return;
-      const insertBefore = anchor + (before ? 0 : 1);
-      await get(host, `${resource}/items`, {}, { range_start: from, insert_before: Math.max(0, insertBefore), range_length: 1 }, 'PUT');
+      const member = parseMember(memberId);
+      const anchor = parseMember(anchorId);
+      if (typeof before !== 'boolean' || member.snapshot !== anchor.snapshot || member.position === anchor.position) fail('INVALID_ARGUMENT');
+      await checkMembers(host, playlistId, [member, anchor]);
+      const insertBefore = anchor.position + (before ? 0 : 1);
+      if (insertBefore === member.position || insertBefore === member.position + 1) return;
+      await get(host, `${resource}/items`, {}, {
+        range_start: member.position, insert_before: insertBefore, range_length: 1, snapshot_id: member.snapshot,
+      }, 'PUT');
     },
     accountSummary: profile,
     async authenticationStatus(host) {
@@ -245,13 +282,22 @@
         return { summary: likedSongs, tracks: pageResult(data, page, size, entry => track(entry?.track)) };
       }
       const resource = `playlists/${id(value)}`;
-      const rawPlaylist = await get(host, resource, { fields: 'id,name,images,description,collaborative,owner(id,display_name),items(total),tracks(total)' });
-      const summary = playlist(rawPlaylist, rawPlaylist?.owner?.id);
+      const rawPlaylist = await get(host, resource, { fields: 'id,name,images,description,collaborative,owner(id,display_name),snapshot_id,items(total),tracks(total)' });
+      const account = await profile(host);
+      if (!account) fail('LOGIN_REQUIRED');
+      const summary = playlist(rawPlaylist, account.id);
       if (!summary || summary.id !== value) fail('NOT_FOUND');
       const pageOpts = paging(page, size);
       const data = await get(host, `${resource}/items`, { ...pageOpts, fields: 'items(item(id,name,type,is_local,is_playable,duration_ms,external_ids(isrc),artists(id,name),album(id,name,images)),track(id,name,type,is_local,is_playable,duration_ms,external_ids(isrc),artists(id,name),album(id,name,images))),total,next' });
       const tracks = pageResult(data, page, size, entry => track(entry?.item ?? entry?.track));
-      const memberIds = tracks.items.map((item, idx) => `${pageOpts.offset + idx}:${item.id}`);
+      const current = snapshotId(rawPlaylist?.snapshot_id) && summary.isEditable
+        ? await get(host, resource, { fields: 'id,snapshot_id' }) : null;
+      const consistent = current?.id === value && current.snapshot_id === rawPlaylist.snapshot_id;
+      const memberIds = (consistent && Array.isArray(data?.items) ? data.items : []).slice(0, size)
+        .map((entry, index) => {
+          const item = track(entry?.item ?? entry?.track);
+          return item ? `${pageOpts.offset + index}:${item.id}:${rawPlaylist.snapshot_id}` : null;
+        }).filter(Boolean);
       return { summary, tracks, ...(memberIds.length ? { memberIds } : {}) };
     },
     async albumDetail(value, page, size, host) {
@@ -275,18 +321,32 @@
       return pageResult(await get(host, 'me/albums', paging(page, size)), page, size, entry => album(entry?.album));
     },
     async followedArtists(page, size, host) {
-      const key = `following.${Math.min(size, 50)}`;
-      const saved = page === 1 ? {} : JSON.parse(await host.storage.get(key) ?? '{}');
-      const after = saved[page];
-      if (page > 1 && !isId(after)) return empty(page, size);
-      const data = await get(host, 'me/following', { type: 'artist', limit: Math.min(size, 50), ...(after ? { after } : {}) });
-      const result = pageResult(data.artists, page, size, artist);
-      const cursor = data.artists?.cursors?.after;
-      result.hasMore = result.hasMore && isId(cursor) && cursor !== after;
-      if (result.hasMore) saved[page + 1] = cursor;
-      else delete saved[page + 1];
-      for (const position of Object.keys(saved)) if (Number(position) < page - 10) delete saved[position];
-      await host.storage.set(key, JSON.stringify(saved));
+      const account = await profile(host);
+      if (!account) fail('LOGIN_REQUIRED');
+      const key = `following.${Math.min(size,50)}`;
+      let state;
+      try { state = JSON.parse(await host.storage.get(key) ?? '{}'); } catch { state = {}; }
+      const saved = page > 1 && state?.account === account.id && state.pages && typeof state.pages === 'object' ? state.pages : {};
+      let current = page;
+      while (current>1 && !isId(saved[current]) && page-current<15) current--;
+      if (page-current>=15) fail('UNSUPPORTED_OPERATION');
+      let result;
+      for (;current<=page;current++) {
+        const after = current===1 ? null : saved[current];
+        const data = await get(host,'me/following',{type:'artist',limit:Math.min(size,50),...(after ? {after} : {})});
+        if (!Array.isArray(data.artists?.items)) fail('NETWORK_REQUEST_FAILED');
+        result = pageResult(data.artists,current,size,artist);
+        const cursor = data.artists.cursors?.after;
+        if (result.hasMore && (!isId(cursor) || cursor===after)) fail('NETWORK_REQUEST_FAILED');
+        if (result.hasMore) saved[current+1]=cursor;
+        else {
+          delete saved[current+1];
+          if (current<page) result=empty(page,size);
+          break;
+        }
+      }
+      for (const position of Object.keys(saved)) if (+position<page-10 || +position>current+1) delete saved[position];
+      await host.storage.set(key,JSON.stringify({account:account.id,pages:saved}));
       return result;
     },
     async uiPage(_request, host) {

@@ -42,7 +42,7 @@ test('credentials expire explicitly', async () => {
 test('playlist detail maps current and legacy item fields', async () => {
   const result = await plugin.playlistDetail(resource, 1, 10, host(url => url.pathname.endsWith('/items')
     ? json({ items: [{ item: { id: resource, name: 'Current' } }, { track: { id: resource, name: 'Legacy' } }, { item: null }] })
-    : json({ id: resource, name: 'Playlist' })));
+    : url.pathname === '/v1/me' ? json({ id: 'listener' }) : json({ id: resource, name: 'Playlist' })));
   assert.deepEqual(Array.from(result.tracks.items, item => item.title), ['Current', 'Legacy']);
 });
 
@@ -112,27 +112,90 @@ test('catalog retains old album and playlist metadata', async () => {
   assert.equal(p.trackCount, 9);
 });
 
-test('supports playlist create, rename, delete, removeMember and reorder', async () => {
+test('playlist writes do not delete duplicates or reorder stale positions', async () => {
   const calls = [];
   const context = { account: { id: 'local' }, http: { async request(request) {
     const u = new URL(request.url);
-    calls.push([request.method, u.pathname, request.body ? JSON.parse(request.body) : null]);
+    calls.push([request.method, u.pathname]);
     if (request.method === 'POST' && u.pathname === '/v1/me/playlists') return json({ id: resource, name: 'New List', owner: { id: 'me' } });
-    return request.method === 'GET' ? json({}) : { status: 200, body: '' };
+    return { status: 200, body: '' };
   } } };
-  const created = await plugin.createPlaylist('New List', context);
-  assert.equal(created.id, resource);
+  await plugin.createPlaylist('New List', context);
   await plugin.renamePlaylist(resource, 'Renamed', context);
-  await plugin.removePlaylistMember(resource, `1:${resource}`, context);
-  await plugin.movePlaylistMember(resource, `0:${resource}`, `2:${'a'.repeat(22)}`, false, context);
+  await assert.rejects(plugin.removePlaylistMember(resource,`0:${resource}`,context),{code:'INVALID_ARGUMENT'});
+  await assert.rejects(() => plugin.movePlaylistMember(resource, `0:${resource}`, `2:${'a'.repeat(22)}`, false, context), {code: 'INVALID_ARGUMENT'});
   await plugin.deletePlaylist(resource, context);
-  assert.deepEqual(calls.map(([m, p]) => `${m} ${p}`), [
-    'POST /v1/me/playlists',
-    `PUT /v1/playlists/${resource}`,
-    `DELETE /v1/playlists/${resource}/items`,
-    `PUT /v1/playlists/${resource}/items`,
-    `DELETE /v1/playlists/${resource}/followers`,
+  assert.deepEqual(calls.map(([method, path]) => `${method} ${path}`), [
+    'POST /v1/me/playlists', `PUT /v1/playlists/${resource}`, `DELETE /v1/playlists/${resource}/followers`,
   ]);
-  assert.deepEqual(calls[2][2], { uris: [`spotify:track:${resource}`] });
-  assert.deepEqual(calls[3][2], { range_start: 0, insert_before: 3, range_length: 1 });
+});
+
+test('playlist detail preserves original positions and checks the logged in owner', async () => {
+  const second = 'a'.repeat(22);
+  const mock = host(url => {
+    if (url.pathname === '/v1/me') return json({id: 'listener'});
+    if (url.pathname.endsWith('/items')) return json({items: [
+      {item: {id: resource, name: 'First'}}, {item: null}, {track: {id: second, name: 'Third'}},
+    ]});
+    const owner = url.searchParams.get('fields')?.includes('display_name') ? 'listener' : 'someone-else';
+    return json({id: resource, name: 'Example', snapshot_id: 'fixture', owner: {id: owner}});
+  });
+  const detail = await plugin.playlistDetail(resource, 2, 3, mock);
+  assert.equal(detail.summary.isEditable, true);
+  assert.deepEqual(Array.from(detail.memberIds), [`3:${resource}:fixture`, `5:${second}:fixture`]);
+});
+
+
+test('reorder validates both occurrences and sends only a snapshot-bound write', async () => {
+  let snapshot = 'fixture';
+  const writes = [];
+  const mock = {account: {id: 'local'}, http: {async request(request) {
+    const url = new URL(request.url);
+    if (request.method === 'PUT') { writes.push(JSON.parse(request.body)); return json({}); }
+    if (url.pathname === '/v1/me') return json({id: 'listener'});
+    if (url.pathname.endsWith('/items')) return json({items: [{item: {id: resource}}]});
+    return json({id: resource, owner: {id: 'listener'}, snapshot_id: snapshot});
+  }}};
+  await plugin.movePlaylistMember(resource, `0:${resource}:fixture`, `2:${resource}:fixture`, false, mock);
+  assert.deepEqual(writes, [{range_start: 0, insert_before: 3, range_length: 1, snapshot_id: 'fixture'}]);
+  snapshot = 'new';
+  await assert.rejects(() => plugin.movePlaylistMember(resource, `0:${resource}:fixture`, `2:${resource}:fixture`, false, mock), {code: 'NOT_FOUND'});
+  assert.equal(writes.length, 1);
+});
+
+test('writable pagination filters the full source before slicing',async()=>{
+  const context={account:{id:'a'},http:{request:async ({url})=>{
+    const u=new URL(url);
+    if(u.pathname==='/v1/me')return json({id:'me'});
+    const offset=Number(u.searchParams.get('offset'));
+    return json({total:3,items:offset ? [{id:'c'.repeat(22),name:'last',owner:{id:'me'}}] :
+      [{id:'a'.repeat(22),name:'not mine',owner:{id:'other'}},{id:'b'.repeat(22),name:'first',owner:{id:'me'}}]});
+  }}};
+  const result=await plugin.writablePlaylists(2,1,context);
+  assert.equal(result.total,2);assert.equal(result.items[0].title,'last');assert.equal(result.hasMore,false);
+});
+test('following cursor cannot move between account identities',async()=>{
+  let owner='A',saved;const queries=[];
+  const context={account:{id:'plugin'},storage:{get:async()=>saved,set:async(k,v)=>{saved=v;}},http:{request:async({url})=>{
+    const u=new URL(url);if(u.pathname==='/v1/me')return json({id:owner});
+    const after=u.searchParams.get('after');queries.push(after);
+    return json({artists:{items:[{id:resource,name:'Singer'}],next:after?null:'next',cursors:{after:owner.repeat(22)}}});
+  }}};
+  await plugin.followedArtists(1,1,context);owner='B';await plugin.followedArtists(2,1,context);
+  assert.deepEqual(queries,[null,null,'B'.repeat(22)]);
+});
+
+test('position-only deletion checks snapshot twice and never retries unsupported APIs', async()=>{
+  const deletes=[];let snapshot='old',status=200;
+  const ctx={account:{id:'login'},http:{async request(req){
+    const u=new URL(req.url);
+    if(req.method==='DELETE') {deletes.push([u.pathname,JSON.parse(req.body)]);return {status,body:JSON.stringify({snapshot_id:'new'})};}
+    if(u.pathname.endsWith('/me')) return json({id:'owner'});
+    if(u.pathname.endsWith('/items')) {assert.equal(u.searchParams.get('offset'),'5'); return json({items:[{item:{id:resource}}]});}
+    return json({id:resource,owner:{id:'owner'},snapshot_id:snapshot});
+  }}};
+  const remove=()=>plugin.removePlaylistMember(resource,`5:${resource}:old`,ctx);
+  await remove();assert.deepEqual(deletes[0],[`/v1/playlists/${resource}/tracks`,{tracks:[{uri:`spotify:track:${resource}`,positions:[5]}],snapshot_id:'old'}]);
+  snapshot='other';await assert.rejects(remove(),{code:'NOT_FOUND'});assert.equal(deletes.length,1);
+  snapshot='old';status=404;await assert.rejects(remove(),{code:'NOT_FOUND'});assert.equal(deletes.length,2);
 });
