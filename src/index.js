@@ -103,8 +103,13 @@
     if (typeof user.id !== 'string' || !user.id.trim()) fail('NETWORK_REQUEST_FAILED');
     return { id: user.id, displayName: name(user.display_name, user.id, 120), ...(typeof user.product === 'string' ? { subtitle: user.product } : {}) };
   }
+  async function personalPlaylistPage(host, query) {
+    const data = await get(host, 'me/playlists', query);
+    if (!Array.isArray(data?.items)) fail('NETWORK_REQUEST_FAILED');
+    return data;
+  }
   async function playlists(page, size, host) {
-    return pageResult(await get(host, 'me/playlists', paging(page, size)), page, size, item => playlist(item));
+    return pageResult(await personalPlaylistPage(host, paging(page, size)), page, size, item => playlist(item));
   }
   const likedSongs = { id: 'liked-songs', title: '已点赞歌曲', isEditable: false };
   const snapshotId = value => typeof value === 'string' && /^[A-Za-z0-9+/_=-]{1,256}$/.test(value);
@@ -220,10 +225,10 @@
       const limit = Math.min(size, 50);
       const offset = (page - 1) * limit;
       if (page === 1 && limit === 1) {
-        const data = await get(host, 'me/playlists', { limit: 1 });
+        const data = await personalPlaylistPage(host, { limit: 1 });
         return { ...empty(page, size), items: [likedSongs], hasMore: Boolean(data.items?.length) };
       }
-      const data = await get(host, 'me/playlists', {
+      const data = await personalPlaylistPage(host, {
         offset: Math.max(0, offset - 1), limit: page === 1 ? limit - 1 : limit,
       });
       const result = pageResult(data, page, size, item => playlist(item));

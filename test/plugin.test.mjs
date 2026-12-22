@@ -214,3 +214,28 @@ test('search uses the reported total if a full chunk omits next', async () => {
   assert.equal(result.items.length, 12);
   assert.equal(result.hasMore, false);
 });
+
+test('private playlist pages distinguish valid empty pages from malformed successful bodies', async () => {
+  const read = fn => host(url => {
+    assert.equal(url.pathname, '/v1/me/playlists');
+    return json(fn());
+  });
+  for (const [label, value] of [['missing items', {}], ['error object', {error:{status:404}}],
+    ['wrong type', {items:{}}], ['empty body', null]]) {
+    for (const [page,size] of [[1,1],[1,10],[2,10]]) {
+      await assert.rejects(plugin.userPlaylists(page,size,read(() => value)),
+        {code:'NETWORK_REQUEST_FAILED'}, label);
+    }
+    await assert.rejects(plugin.playlists(1,10,read(() => value)), {code:'NETWORK_REQUEST_FAILED'}, label);
+  }
+  const good = read(() => ({items:[], total:0, next:null}));
+  for (const size of [1,10]) {
+    const first = await plugin.userPlaylists(1,size,good);
+    assert.deepEqual(Array.from(first.items, item => item.id), ['liked-songs']);
+    assert.equal(first.hasMore,false);
+  }
+  const second = await plugin.userPlaylists(2,10,good);
+  assert.equal(second.items.length, 0);
+  assert.equal(second.hasMore, false);
+  assert.equal((await plugin.playlists(1,10,good)).items.length, 0);
+});
