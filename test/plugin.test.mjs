@@ -199,3 +199,18 @@ test('position-only deletion checks snapshot twice and never retries unsupported
   snapshot='other';await assert.rejects(remove(),{code:'NOT_FOUND'});assert.equal(deletes.length,1);
   snapshot='old';status=404;await assert.rejects(remove(),{code:'NOT_FOUND'});assert.equal(deletes.length,2);
 });
+
+test('search uses the reported total if a full chunk omits next', async () => {
+  const calls = [];
+  const result = await plugin.search('catalog', 1, 12, host(url => {
+    const offset = Number(url.searchParams.get('offset'));
+    const limit = Number(url.searchParams.get('limit'));
+    calls.push([offset, limit]);
+    return json({ tracks: { total: 12, items: Array.from({ length: limit }, (_, i) => ({
+      id: String(offset + i).padStart(22, '0'), name: 'Song',
+    })) } });
+  }));
+  assert.deepEqual(calls, [[0, 10], [10, 2]]);
+  assert.equal(result.items.length, 12);
+  assert.equal(result.hasMore, false);
+});

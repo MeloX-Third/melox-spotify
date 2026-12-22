@@ -90,7 +90,9 @@
       if (batch.total !== undefined) result.total = batch.total;
       offset += received;
       remaining -= received;
-      result.hasMore = received === limit && offset <= 1000 && batch.hasMore;
+      // Some catalog responses omit next but retain a usable total.
+      const more = batch.hasMore || (data?.next === undefined && batch.total !== undefined && offset < batch.total);
+      result.hasMore = received === limit && offset <= 1000 && more;
       if (!result.hasMore) break;
     }
     return result;
