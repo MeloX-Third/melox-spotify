@@ -164,7 +164,38 @@
     return { lines: [] };
   }
 
+  // The host requests complete pages of 100; the Spotify endpoint allows 50 rows per call.
+  // Never silently drop an unmappable row from a snapshot that can later be persisted.
+  async function favoriteTracksPage(page, pageSize, host) {
+    if (!Number.isInteger(page) || page < 1 || page > 100 ||
+        !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) fail('INVALID_ARGUMENT');
+    if (!host.account?.id) fail('LOGIN_REQUIRED');
+    const account = host.account.id;
+    const start = (page - 1) * pageSize;
+    const items = [], seen = new Set();
+    let total;
+    do {
+      if (host.account?.id !== account) fail('CANCELLED');
+      const offset = start + items.length, limit = Math.min(50, pageSize - items.length);
+      const batch = await get(host, 'me/tracks', { offset, limit });
+      if (host.account?.id !== account) fail('CANCELLED');
+      if (!Number.isSafeInteger(batch?.total) || batch.total < 0 || batch.total > 10000 ||
+          (total !== undefined && batch.total !== total) || batch.offset !== offset ||
+          !Array.isArray(batch.items) || batch.items.length !== Math.min(limit, Math.max(0, batch.total - offset))) {
+        fail('INVALID_ARGUMENT');
+      }
+      total = batch.total;
+      for (const row of batch.items) {
+        const mapped = track(row?.item ?? row?.track ?? row);
+        if (!mapped || seen.has(mapped.id)) fail('INVALID_ARGUMENT');
+        seen.add(mapped.id); items.push(mapped);
+      }
+    } while (items.length < pageSize && start + items.length < total);
+    return { items, page, pageSize, total, hasMore: start + items.length < total };
+  }
+
   globalThis.meloxPlugin = {
+    favoriteTracksPage,
     async mediaOrder(requested,options) {
       if(!Array.isArray(options)||!options.length||options.length>128) throw {code:'INVALID_ARGUMENT'};
       const compare = (a,b) => b.score-a.score || a.priority-b.priority;
